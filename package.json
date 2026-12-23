@@ -1,16 +1,14 @@
 {
   "name": "tic-tac-toe-multiplayer",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview"
   },
-  "dependencies": {
-    "peerjs": "^1.5.4"
-  },
+  "dependencies": {},
   "devDependencies": {
     "vite": "^6.0.0"
   }

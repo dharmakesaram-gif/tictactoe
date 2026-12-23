@@ -1,5 +1,4 @@
 import './style.css';
-import { Peer } from 'peerjs';
 
 const WIN_LINES = [
   [0, 1, 2],
@@ -13,8 +12,11 @@ const WIN_LINES = [
 ];
 
 const ROOM_CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const PEER_PREFIX = 'ttt-mp-';
 const REACTIONS = ['🔥', '👏', 'GG!', 'Nice move!', 'Rematch?'];
+const POLL_INTERVAL_MS = 700;
+
+// Unique in-memory ID per browser tab so two tabs in the same browser play as distinct players
+const PLAYER_ID = `p_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
 
 const state = {
   mode: 'online', // 'online' | 'local' | 'ai'
@@ -25,14 +27,15 @@ const state = {
   winningLine: [],
   scores: { X: 0, O: 0, draws: 0 },
 
-  // Online P2P state
+  // Online multiplayer state
   playerName: 'Player',
   opponentName: 'Opponent',
   mySymbol: null, // 'X' (host) | 'O' (guest)
   roomCode: '',
+  roomVersion: 0,
+  serverRoom: null,
+  lastSeenReactionId: null,
   joinCodeInput: '',
-  peer: null,
-  conn: null,
   connectionStatus: 'idle', // 'idle' | 'creating' | 'waiting' | 'joining' | 'connected' | 'disconnected' | 'error'
   statusMessage: 'Create a room or enter a code to play online.',
   banner: null, // { type: 'error' | 'info', text: string }
@@ -43,6 +46,10 @@ const state = {
 let toastTimer = null;
 let copyTimer = null;
 let aiMoveTimer = null;
+let pollTimer = null;
+let pollInFlight = false;
+let broadcastChannel = null;
+let actionBusy = false;
 
 function generateRoomCode() {
   let code = '';
@@ -102,112 +109,215 @@ function resetBoard(nextRound = false) {
   state.winningLine = [];
 }
 
-function teardownPeer() {
-  if (state.conn) {
+function stopSync() {
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  pollInFlight = false;
+  if (broadcastChannel) {
     try {
-      state.conn.close();
+      broadcastChannel.close();
     } catch {
       // ignore close errors
     }
-    state.conn = null;
+    broadcastChannel = null;
   }
-  if (state.peer) {
-    try {
-      state.peer.destroy();
-    } catch {
-      // ignore destroy errors
-    }
-    state.peer = null;
-  }
+}
+
+function teardownRoom() {
+  stopSync();
   state.roomCode = '';
+  state.roomVersion = 0;
+  state.serverRoom = null;
+  state.lastSeenReactionId = null;
   state.mySymbol = null;
   state.connectionStatus = 'idle';
   state.statusMessage = 'Create a room or enter a code to play online.';
   state.opponentName = 'Opponent';
 }
 
-function sendMessage(payload) {
-  if (state.conn && state.conn.open) {
-    state.conn.send(payload);
+function broadcastMessage(payload) {
+  if (broadcastChannel) {
+    try {
+      broadcastChannel.postMessage(payload);
+    } catch {
+      // ignore channel errors
+    }
   }
 }
 
-function attachConnectionHandlers(conn, isHost) {
-  state.conn = conn;
-
-  conn.on('open', () => {
-    state.connectionStatus = 'connected';
-    state.statusMessage = isHost ? 'Opponent joined! Match started.' : 'Connected to room! Match started.';
-    setBanner(null, null);
-    resetScores();
-    resetBoard(false);
-    sendMessage({ type: 'HELLO', name: state.playerName.trim() || (isHost ? 'Host (X)' : 'Guest (O)') });
-    render();
+async function apiCall(body) {
+  const res = await fetch('/api/room', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    cache: 'no-store',
+    body: JSON.stringify(body),
   });
-
-  conn.on('data', (raw) => {
-    if (!raw || typeof raw !== 'object') return;
-    switch (raw.type) {
-      case 'HELLO': {
-        state.opponentName = String(raw.name || 'Opponent').slice(0, 20);
-        showToast(`${state.opponentName} connected!`);
-        render();
-        break;
-      }
-      case 'MOVE': {
-        const idx = Number(raw.index);
-        const sym = raw.symbol;
-        if (
-          Number.isInteger(idx) &&
-          idx >= 0 &&
-          idx < 9 &&
-          (sym === 'X' || sym === 'O') &&
-          state.board[idx] === null &&
-          !state.winner &&
-          state.currentTurn === sym
-        ) {
-          applyMove(idx, sym, false);
-        }
-        break;
-      }
-      case 'REMATCH': {
-        resetBoard(true);
-        setBanner('info', `${state.opponentName} started a rematch — ${state.currentTurn} goes first.`);
-        render();
-        break;
-      }
-      case 'REACTION': {
-        const text = String(raw.text || '').slice(0, 24);
-        if (text) {
-          showToast(`${state.opponentName}: ${text}`);
-        }
-        break;
-      }
-      default:
-        break;
-    }
-  });
-
-  conn.on('close', () => {
-    state.conn = null;
-    if (state.mode === 'online') {
-      state.connectionStatus = 'disconnected';
-      state.statusMessage = 'Opponent disconnected.';
-      setBanner('error', 'Your opponent left the room.');
-      render();
-    }
-  });
-
-  conn.on('error', () => {
-    state.connectionStatus = 'error';
-    state.statusMessage = 'Connection error occurred.';
-    setBanner('error', 'Peer connection error. Please try reconnecting.');
-    render();
-  });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = { ok: false, message: `Server returned status ${res.status}` };
+  }
+  return { status: res.status, data };
 }
 
-function createRoom(retryCount = 0) {
-  teardownPeer();
+function applyServerRoom(room, options = {}) {
+  if (!room || !room.code || room.code !== state.roomCode) return false;
+  if (!options.force && typeof room.version === 'number' && room.version < state.roomVersion) {
+    return false;
+  }
+
+  const prevStatus = state.connectionStatus;
+  const prevVersion = state.roomVersion;
+  const nextStatus = room.hostId && room.guestId ? 'connected' : 'waiting';
+
+  state.serverRoom = room;
+  state.roomVersion = room.version;
+  state.board = room.board.slice();
+  state.round = room.round;
+  state.currentTurn = room.currentTurn;
+  state.winner = room.winner;
+  state.winningLine = Array.isArray(room.winningLine) ? room.winningLine.slice() : [];
+  state.scores = { ...room.scores };
+
+  if (state.mySymbol === 'X') {
+    state.opponentName = room.guestName || 'Opponent';
+  } else if (state.mySymbol === 'O') {
+    state.opponentName = room.hostName || 'Host';
+  }
+
+  state.connectionStatus = nextStatus;
+  if (nextStatus === 'connected') {
+    if (prevStatus !== 'connected') {
+      state.statusMessage =
+        state.mySymbol === 'X' ? 'Opponent joined! Match started.' : 'Connected to room! Match started.';
+      setBanner(null, null);
+    } else {
+      state.statusMessage =
+        state.mySymbol === 'X' ? 'Opponent joined! Match started.' : 'Connected to room! Match started.';
+    }
+  } else {
+    state.statusMessage = 'Waiting for opponent to join...';
+  }
+
+  let toastShown = false;
+  if (room.lastReaction && room.lastReaction.id !== state.lastSeenReactionId) {
+    state.lastSeenReactionId = room.lastReaction.id;
+    if (room.lastReaction.senderSymbol !== state.mySymbol && room.lastReaction.text) {
+      showToast(`${room.lastReaction.senderName}: ${room.lastReaction.text}`);
+      toastShown = true;
+    }
+  }
+
+  if (options.broadcast) {
+    broadcastMessage({ type: 'ROOM_SYNC', room });
+  }
+
+  const changed = prevStatus !== nextStatus || prevVersion !== room.version || Boolean(options.force);
+  if (changed && !toastShown) {
+    render();
+  }
+  return changed;
+}
+
+function openRoomChannel(code) {
+  if (broadcastChannel) {
+    try {
+      broadcastChannel.close();
+    } catch {
+      // ignore
+    }
+    broadcastChannel = null;
+  }
+  if (typeof BroadcastChannel === 'undefined') return;
+
+  const channel = new BroadcastChannel(`ttt-room-${code}`);
+  broadcastChannel = channel;
+
+  channel.onmessage = (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.type === 'ROOM_SYNC' && msg.room && msg.room.code === state.roomCode) {
+      applyServerRoom(msg.room);
+      return;
+    }
+
+    // Instant multi-tab join handshake inside the same browser
+    if (
+      msg.type === 'JOIN_DIRECT' &&
+      state.mySymbol === 'X' &&
+      state.serverRoom &&
+      msg.guestId &&
+      msg.guestId !== PLAYER_ID
+    ) {
+      if (!state.serverRoom.guestId || state.serverRoom.guestId === msg.guestId) {
+        const updatedRoom = {
+          ...state.serverRoom,
+          guestId: String(msg.guestId).slice(0, 64),
+          guestName: String(msg.guestName || 'Guest').trim().slice(0, 20) || 'Guest',
+          version: state.serverRoom.version + 1,
+          lastUpdated: Date.now(),
+        };
+        applyServerRoom(updatedRoom, { broadcast: true, force: true });
+        // Push updated room back to the serverless API so cross-device state also stays in sync
+        apiCall({
+          action: 'sync',
+          code: state.roomCode,
+          playerId: PLAYER_ID,
+          playerName: state.playerName,
+          clientRoom: updatedRoom,
+        }).catch(() => {});
+      }
+    }
+  };
+}
+
+function scheduleNextPoll() {
+  if (pollTimer) clearTimeout(pollTimer);
+  if (state.mode !== 'online' || !state.roomCode) return;
+  const jitter = Math.floor(Math.random() * 120);
+  pollTimer = setTimeout(pollRoom, POLL_INTERVAL_MS + jitter);
+}
+
+async function pollRoom() {
+  if (state.mode !== 'online' || !state.roomCode) return;
+  if (pollInFlight) {
+    scheduleNextPoll();
+    return;
+  }
+
+  pollInFlight = true;
+  const activeCode = state.roomCode;
+  try {
+    const { data } = await apiCall({
+      action: 'sync',
+      code: activeCode,
+      playerId: PLAYER_ID,
+      playerName: state.playerName,
+      clientRoom: state.serverRoom,
+    });
+    if (state.roomCode !== activeCode) return;
+    if (data && data.ok && data.room) {
+      const updated = applyServerRoom(data.room);
+      if (updated) {
+        broadcastMessage({ type: 'ROOM_SYNC', room: data.room });
+      }
+    }
+  } catch {
+    // Transient network hiccup; keep polling quietly
+  } finally {
+    pollInFlight = false;
+    if (state.mode === 'online' && state.roomCode === activeCode) {
+      scheduleNextPoll();
+    }
+  }
+}
+
+async function createRoom() {
+  teardownRoom();
   setBanner(null, null);
 
   const code = generateRoomCode();
@@ -218,44 +328,49 @@ function createRoom(retryCount = 0) {
   state.playerName = state.playerName === 'Player' ? 'Host' : state.playerName;
   render();
 
-  const peer = new Peer(`${PEER_PREFIX}${code}`);
-  state.peer = peer;
+  try {
+    const { data } = await apiCall({
+      action: 'create',
+      code,
+      playerId: PLAYER_ID,
+      playerName: state.playerName.trim() || 'Host',
+    });
 
-  peer.on('open', () => {
-    state.connectionStatus = 'waiting';
-    state.statusMessage = 'Waiting for opponent to join...';
-    render();
-  });
-
-  peer.on('connection', (incomingConn) => {
-    if (state.conn && state.conn.open) {
-      incomingConn.close();
+    if (!data || !data.ok || !data.room) {
+      state.connectionStatus = 'error';
+      state.statusMessage = 'Could not create room.';
+      setBanner('error', data?.message || 'Failed to create room.');
+      render();
       return;
     }
-    attachConnectionHandlers(incomingConn, true);
-  });
 
-  peer.on('error', (err) => {
-    if (err.type === 'unavailable-id' && retryCount < 4) {
-      createRoom(retryCount + 1);
-      return;
-    }
+    state.roomCode = data.room.code;
+    state.mySymbol = 'X';
+    openRoomChannel(state.roomCode);
+    applyServerRoom(data.room, { force: true, broadcast: true });
+    scheduleNextPoll();
+  } catch {
     state.connectionStatus = 'error';
     state.statusMessage = 'Could not create room.';
-    setBanner('error', err.message || `Peer error: ${err.type}`);
+    setBanner('error', 'Network error while creating room. Please try again.');
     render();
-  });
+  }
 }
 
-function joinRoom(rawCode) {
-  const code = String(rawCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+async function joinRoom(rawCode) {
+  const code = String(rawCode || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6);
+
   if (code.length < 4) {
     setBanner('error', 'Please enter a valid 6-character room code.');
     render();
     return;
   }
 
-  teardownPeer();
+  teardownRoom();
   setBanner(null, null);
 
   state.roomCode = code;
@@ -264,30 +379,63 @@ function joinRoom(rawCode) {
   state.connectionStatus = 'joining';
   state.statusMessage = `Joining room ${code}...`;
   state.playerName = state.playerName === 'Player' ? 'Guest' : state.playerName;
+  openRoomChannel(code);
   render();
 
-  const peer = new Peer();
-  state.peer = peer;
-
-  peer.on('open', () => {
-    const conn = peer.connect(`${PEER_PREFIX}${code}`, { reliable: true });
-    attachConnectionHandlers(conn, false);
+  // Notify any host tab in the same browser immediately via BroadcastChannel
+  broadcastMessage({
+    type: 'JOIN_DIRECT',
+    guestId: PLAYER_ID,
+    guestName: state.playerName.trim() || 'Guest',
   });
 
-  peer.on('error', (err) => {
-    state.connectionStatus = 'error';
-    if (err.type === 'peer-unavailable') {
-      state.statusMessage = 'Room not found.';
-      setBanner('error', 'Room not found or host is offline. Double-check the code.');
-    } else {
-      state.statusMessage = 'Could not join room.';
-      setBanner('error', err.message || `Connection failed: ${err.type}`);
+  try {
+    const { data } = await apiCall({
+      action: 'join',
+      code,
+      playerId: PLAYER_ID,
+      playerName: state.playerName.trim() || 'Guest',
+    });
+
+    // If BroadcastChannel already connected us to the room while API was responding, keep the newer room state
+    if (state.connectionStatus === 'connected' && state.serverRoom) {
+      scheduleNextPoll();
+      return;
     }
+
+    if (data && data.ok && data.room) {
+      state.mySymbol = data.symbol || 'O';
+      applyServerRoom(data.room, { force: true, broadcast: true });
+      scheduleNextPoll();
+      return;
+    }
+
+    // Give BroadcastChannel host a brief window to reply before showing Room Not Found
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    if (state.connectionStatus === 'connected' && state.serverRoom) {
+      scheduleNextPoll();
+      return;
+    }
+
+    stopSync();
+    state.connectionStatus = 'error';
+    state.statusMessage = data?.error === 'ROOM_FULL' ? 'Room is full.' : 'Room not found.';
+    setBanner('error', data?.message || 'Room not found or expired. Double-check the code.');
     render();
-  });
+  } catch {
+    if (state.connectionStatus === 'connected' && state.serverRoom) {
+      scheduleNextPoll();
+      return;
+    }
+    stopSync();
+    state.connectionStatus = 'error';
+    state.statusMessage = 'Could not join room.';
+    setBanner('error', 'Network error while joining room. Please try again.');
+    render();
+  }
 }
 
-function applyMove(index, symbol, broadcast = true) {
+function applyLocalMove(index, symbol) {
   state.board[index] = symbol;
   const result = checkWinner(state.board);
 
@@ -303,19 +451,62 @@ function applyMove(index, symbol, broadcast = true) {
     state.currentTurn = symbol === 'X' ? 'O' : 'X';
   }
 
-  if (broadcast && state.mode === 'online') {
-    sendMessage({ type: 'MOVE', index, symbol });
-  }
-
   render();
 
   if (state.mode === 'ai' && !state.winner && state.currentTurn === 'O') {
     aiMoveTimer = setTimeout(() => {
       const move = findBestMove(state.board);
       if (move !== null) {
-        applyMove(move, 'O', false);
+        applyLocalMove(move, 'O');
       }
     }, 320);
+  }
+}
+
+async function submitOnlineMove(index) {
+  if (actionBusy || !state.serverRoom) return;
+  if (state.connectionStatus !== 'connected' || state.currentTurn !== state.mySymbol) return;
+  if (state.board[index] !== null || state.winner) return;
+
+  actionBusy = true;
+  setBanner(null, null);
+
+  // Build optimistic snapshot so both tabs update instantaneously
+  const nextBoard = state.board.slice();
+  nextBoard[index] = state.mySymbol;
+  const result = checkWinner(nextBoard);
+  const nextScores = { ...state.scores };
+  if (result.winner === 'draw') nextScores.draws += 1;
+  else if (result.winner) nextScores[result.winner] += 1;
+
+  const optimisticRoom = {
+    ...state.serverRoom,
+    board: nextBoard,
+    currentTurn: result.winner ? state.currentTurn : state.mySymbol === 'X' ? 'O' : 'X',
+    winner: result.winner,
+    winningLine: result.line,
+    scores: nextScores,
+    version: state.serverRoom.version + 1,
+    lastUpdated: Date.now(),
+  };
+
+  applyServerRoom(optimisticRoom, { force: true, broadcast: true });
+
+  try {
+    const { data } = await apiCall({
+      action: 'move',
+      code: state.roomCode,
+      playerId: PLAYER_ID,
+      index,
+      clientRoom: optimisticRoom,
+    });
+    if (data && data.ok && data.room) {
+      applyServerRoom(data.room, { broadcast: true });
+    }
+  } catch {
+    // BroadcastChannel already synced same-browser tabs; polling will re-sync
+  } finally {
+    actionBusy = false;
   }
 }
 
@@ -323,52 +514,104 @@ function handleCellClick(index) {
   if (state.board[index] !== null || state.winner) return;
 
   if (state.mode === 'online') {
-    if (state.connectionStatus !== 'connected' || !state.conn || !state.conn.open) return;
-    if (state.currentTurn !== state.mySymbol) return;
-    setBanner(null, null);
-    applyMove(index, state.mySymbol, true);
+    submitOnlineMove(index);
     return;
   }
 
   if (state.mode === 'ai') {
     if (state.currentTurn !== 'X') return;
-    applyMove(index, 'X', false);
+    applyLocalMove(index, 'X');
     return;
   }
 
-  applyMove(index, state.currentTurn, false);
+  applyLocalMove(index, state.currentTurn);
 }
 
-function handleRematch() {
+async function handleRematch() {
   setBanner(null, null);
   if (state.mode === 'online') {
-    if (state.conn && state.conn.open) {
-      resetBoard(true);
-      sendMessage({ type: 'REMATCH' });
-      render();
+    if (state.connectionStatus !== 'connected' || !state.serverRoom) return;
+    const nextRound = state.round + 1;
+    const optimisticRoom = {
+      ...state.serverRoom,
+      round: nextRound,
+      board: Array(9).fill(null),
+      currentTurn: getStartingSymbol(nextRound),
+      winner: null,
+      winningLine: [],
+      version: state.serverRoom.version + 1,
+      lastUpdated: Date.now(),
+    };
+    applyServerRoom(optimisticRoom, { force: true, broadcast: true });
+
+    try {
+      const { data } = await apiCall({
+        action: 'rematch',
+        code: state.roomCode,
+        playerId: PLAYER_ID,
+        clientRoom: optimisticRoom,
+      });
+      if (data && data.ok && data.room) {
+        applyServerRoom(data.room, { broadcast: true });
+      }
+    } catch {
+      // keep optimistic state
     }
     return;
   }
+
   resetBoard(true);
   render();
   if (state.mode === 'ai' && state.currentTurn === 'O') {
     aiMoveTimer = setTimeout(() => {
       const move = findBestMove(state.board);
-      if (move !== null) applyMove(move, 'O', false);
+      if (move !== null) applyLocalMove(move, 'O');
     }, 320);
   }
 }
 
-function handleReaction(text) {
-  if (state.mode !== 'online' || state.connectionStatus !== 'connected') return;
-  sendMessage({ type: 'REACTION', text });
+async function handleReaction(text) {
+  if (state.mode !== 'online' || state.connectionStatus !== 'connected' || !state.serverRoom) return;
+
+  const reactionObj = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    senderSymbol: state.mySymbol,
+    senderName: state.playerName.trim() || (state.mySymbol === 'X' ? 'Host' : 'Guest'),
+    text,
+  };
+  const optimisticRoom = {
+    ...state.serverRoom,
+    lastReaction: reactionObj,
+    version: state.serverRoom.version + 1,
+    lastUpdated: Date.now(),
+  };
+
+  state.lastSeenReactionId = reactionObj.id;
+  state.serverRoom = optimisticRoom;
+  state.roomVersion = optimisticRoom.version;
+  broadcastMessage({ type: 'ROOM_SYNC', room: optimisticRoom });
   showToast(`You: ${text}`);
+
+  try {
+    const { data } = await apiCall({
+      action: 'reaction',
+      code: state.roomCode,
+      playerId: PLAYER_ID,
+      text,
+      clientRoom: optimisticRoom,
+    });
+    if (data && data.ok && data.room) {
+      applyServerRoom(data.room, { broadcast: true });
+    }
+  } catch {
+    // ignore transient errors
+  }
 }
 
 function switchMode(newMode) {
   if (state.mode === newMode) return;
   if (newMode !== 'online') {
-    teardownPeer();
+    teardownRoom();
   }
   state.mode = newMode;
   setBanner(null, null);
@@ -463,7 +706,9 @@ function getTurnText() {
     if (state.connectionStatus !== 'connected') {
       return state.mySymbol ? `You are ${state.mySymbol}` : 'Not connected';
     }
-    return state.currentTurn === state.mySymbol ? `Your Turn (${state.mySymbol})` : `${state.opponentName}'s Turn (${state.currentTurn})`;
+    return state.currentTurn === state.mySymbol
+      ? `Your Turn (${state.mySymbol})`
+      : `${state.opponentName}'s Turn (${state.currentTurn})`;
   }
   if (state.mode === 'ai') {
     return state.currentTurn === 'X' ? 'Your Turn (X)' : 'AI Thinking (O)...';
@@ -474,10 +719,10 @@ function getTurnText() {
 function getPlayerLabels() {
   if (state.mode === 'online') {
     if (state.mySymbol === 'X') {
-      return { x: `You (X)`, o: `${state.opponentName} (O)` };
+      return { x: 'You (X)', o: `${state.opponentName} (O)` };
     }
     if (state.mySymbol === 'O') {
-      return { x: `${state.opponentName} (X)`, o: `You (O)` };
+      return { x: `${state.opponentName} (X)`, o: 'You (O)' };
     }
     return { x: 'Player X', o: 'Player O' };
   }
@@ -496,6 +741,11 @@ function escapeHtml(str) {
 }
 
 function render() {
+  const activeEl = document.activeElement;
+  const activeId = activeEl && (activeEl.id === 'player-name-input' || activeEl.id === 'join-code-input') ? activeEl.id : null;
+  const selStart = activeId ? activeEl.selectionStart : null;
+  const selEnd = activeId ? activeEl.selectionEnd : null;
+
   const app = document.getElementById('app');
   const labels = getPlayerLabels();
   const isBoardInteractive =
@@ -539,11 +789,11 @@ function render() {
           Tic-Tac-Toe
           <span class="mark-o">O</span>
         </h1>
-        <p class="subtitle">Real-time WebRTC Multiplayer · Zero Backend Needed</p>
+        <p class="subtitle">Real-time Online Multiplayer · Cloud Room Sync</p>
       </header>
 
       <nav class="mode-tabs" aria-label="Game modes">
-        <button class="mode-tab ${state.mode === 'online' ? 'active' : ''}" data-mode="online">Online P2P</button>
+        <button class="mode-tab ${state.mode === 'online' ? 'active' : ''}" data-mode="online">Online Rooms</button>
         <button class="mode-tab ${state.mode === 'local' ? 'active' : ''}" data-mode="local">Local 2P</button>
         <button class="mode-tab ${state.mode === 'ai' ? 'active' : ''}" data-mode="ai">vs Smart AI</button>
       </nav>
@@ -591,6 +841,9 @@ function render() {
                   </button>
                   <button id="copy-link-btn" class="btn btn-secondary btn-sm">
                     ${state.copiedType === 'link' ? 'Link Copied!' : 'Copy Invite Link'}
+                  </button>
+                  <button id="open-tab-btn" class="btn btn-secondary btn-sm">
+                    Open 2nd Tab
                   </button>
                 </div>
               </div>
@@ -682,6 +935,16 @@ function render() {
   `;
 
   bindEvents();
+
+  if (activeId) {
+    const nextEl = document.getElementById(activeId);
+    if (nextEl) {
+      nextEl.focus();
+      if (selStart !== null && selEnd !== null && typeof nextEl.setSelectionRange === 'function') {
+        nextEl.setSelectionRange(selStart, selEnd);
+      }
+    }
+  }
 }
 
 function bindEvents() {
@@ -728,6 +991,13 @@ function bindEvents() {
   const copyLinkBtn = document.getElementById('copy-link-btn');
   if (copyLinkBtn) {
     copyLinkBtn.addEventListener('click', () => copyText(getInviteUrl(), 'link'));
+  }
+
+  const openTabBtn = document.getElementById('open-tab-btn');
+  if (openTabBtn) {
+    openTabBtn.addEventListener('click', () => {
+      window.open(getInviteUrl(), '_blank', 'noopener');
+    });
   }
 
   document.querySelectorAll('[data-reaction]').forEach((btn) => {
